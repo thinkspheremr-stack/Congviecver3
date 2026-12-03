@@ -1,3 +1,5 @@
+import firebaseConfig from '../../firebase-applet-config.json';
+
 export interface DriveFolder {
   id: string;
   name: string;
@@ -14,6 +16,207 @@ export interface DriveUploadedFile {
   mimeType: string;
   createdTime: string;
   thumbnailLink?: string;
+}
+
+export type DriveErrorCode =
+  | 'TOKEN_EXPIRED'
+  | 'API_DISABLED'
+  | 'INSUFFICIENT_SCOPE'
+  | 'NOT_FOUND'
+  | 'FORBIDDEN'
+  | 'UNKNOWN';
+
+export class DriveApiError extends Error {
+  status: number;
+  code: DriveErrorCode;
+  actionUrl?: string;
+  rawMessage?: string;
+
+  constructor(
+    message: string,
+    opts: {
+      status: number;
+      code: DriveErrorCode;
+      actionUrl?: string;
+      rawMessage?: string;
+    }
+  ) {
+    super(message);
+    this.name = 'DriveApiError';
+    this.status = opts.status;
+    this.code = opts.code;
+    this.actionUrl = opts.actionUrl;
+    this.rawMessage = opts.rawMessage;
+  }
+}
+
+export interface DriveConnectionHealth {
+  ok: boolean;
+  email?: string;
+  displayName?: string;
+  hasFullDriveScope: boolean;
+  hasFileScope: boolean;
+  errorCode?: DriveErrorCode;
+  message?: string;
+  actionUrl?: string;
+  rawMessage?: string;
+}
+
+export const getDriveApiEnableUrl = (): string => {
+  const projectId = (firebaseConfig as { projectId?: string })?.projectId || '';
+  return projectId
+    ? `https://console.cloud.google.com/apis/library/drive.googleapis.com?project=${encodeURIComponent(projectId)}`
+    : 'https://console.cloud.google.com/apis/library/drive.googleapis.com';
+};
+
+/**
+ * Phân tích chính xác mã lỗi JSON từ Google Drive API để chỉ rõ nguyên nhân thật sự:
+ * - Google Drive API chưa được bật trên dự án Firebase/Cloud (403 accessNotConfigured / SERVICE_DISABLED)
+ * - Người dùng chưa tích chọn quyền Google Drive trên màn hình đăng nhập Google (403 insufficientPermissions)
+ * - Token hết hạn (401)
+ * - Không tìm thấy thư mục / chưa được chia sẻ (404 / 403)
+ */
+export async function parseDriveApiError(
+  res: Response,
+  fallbackContext: string
+): Promise<DriveApiError> {
+  const rawText = await res.text().catch(() => '');
+  let rawMessage = rawText;
+  let reason = '';
+  let statusStr = '';
+
+  try {
+    const parsed = JSON.parse(rawText);
+    const errObj = parsed?.error;
+    if (errObj) {
+      rawMessage = errObj.message || rawText;
+      statusStr = errObj.status || '';
+      reason =
+        errObj.errors?.[0]?.reason ||
+        errObj.details?.find((d: any) => d?.reason)?.reason ||
+        '';
+    }
+  } catch {
+    // giữ rawText
+  }
+
+  const combined = `${reason} ${statusStr} ${rawMessage}`.toLowerCase();
+
+  if (res.status === 401 || combined.includes('invalid credentials') || combined.includes('autherror')) {
+    return new DriveApiError(
+      'Phiên đăng nhập Google Drive đã hết hạn (401). Vui lòng bấm "Kết nối lại Google Drive".',
+      { status: res.status, code: 'TOKEN_EXPIRED', rawMessage }
+    );
+  }
+
+  if (
+    combined.includes('accessnotconfigured') ||
+    combined.includes('service_disabled') ||
+    combined.includes('has not been used in project') ||
+    combined.includes('drive.googleapis.com') && combined.includes('disabled')
+  ) {
+    const urlMatch = rawMessage.match(/https:\/\/console\.[^\s"'<>]+/);
+    const projectId = (firebaseConfig as { projectId?: string })?.projectId || 'Firebase';
+    const actionUrl = urlMatch?.[0] || getDriveApiEnableUrl();
+    return new DriveApiError(
+      `Google Drive API chưa được bật trong dự án Google Cloud / Firebase "${projectId}" (lỗi 403 accessNotConfigured). Hãy bấm nút "Bật Google Drive API" → nhấn ENABLE (Bật) → chờ ~30 giây rồi thử lại.`,
+      { status: res.status, code: 'API_DISABLED', actionUrl, rawMessage }
+    );
+  }
+
+  if (
+    combined.includes('insufficientpermissions') ||
+    combined.includes('insufficient_scope') ||
+    combined.includes('insufficient authentication scopes')
+  ) {
+    return new DriveApiError(
+      'Tài khoản Google vừa đăng nhập chưa được cấp đủ quyền Google Drive (403 insufficientPermissions). Vui lòng bấm "Kết nối lại Google Drive" và nhớ tích vào ô cho phép truy cập Google Drive trên cửa sổ Google.',
+      { status: res.status, code: 'INSUFFICIENT_SCOPE', rawMessage }
+    );
+  }
+
+  if (res.status === 404 || combined.includes('notfound')) {
+    return new DriveApiError(
+      'Không tìm thấy thư mục Google Drive này trong tài khoản đang đăng nhập (404). Hãy kiểm tra lại đường link hoặc chắc chắn bạn đang đăng nhập đúng tài khoản Google sở hữu thư mục đó.',
+      { status: res.status, code: 'NOT_FOUND', rawMessage }
+    );
+  }
+
+  if (res.status === 403) {
+    return new DriveApiError(
+      `Google Drive từ chối truy cập (403): ${rawMessage || fallbackContext}`,
+      { status: res.status, code: 'FORBIDDEN', rawMessage }
+    );
+  }
+
+  return new DriveApiError(
+    `${fallbackContext} (${res.status}): ${rawMessage || 'Lỗi không xác định'}`,
+    { status: res.status, code: 'UNKNOWN', rawMessage }
+  );
+}
+
+/**
+ * Kiểm tra sức khỏe kết nối Google Drive (scope của token + trạng thái bật Google Drive API trên dự án Firebase)
+ */
+export async function checkDriveConnectionHealth(token: string): Promise<DriveConnectionHealth> {
+  let hasFullDriveScope = false;
+  let hasFileScope = false;
+
+  try {
+    const tokenRes = await fetch(
+      `https://www.googleapis.com/oauth2/v1/tokeninfo?access_token=${encodeURIComponent(token)}`
+    );
+    if (tokenRes.ok) {
+      const info = await tokenRes.json();
+      const scopes = String(info.scope || '').split(/\s+/);
+      hasFullDriveScope = scopes.includes('https://www.googleapis.com/auth/drive');
+      hasFileScope = scopes.includes('https://www.googleapis.com/auth/drive.file');
+    }
+  } catch {
+    // Bỏ qua nếu tokeninfo bị mạng chặn, kiểm tra tiếp bằng /drive/v3/about
+  }
+
+  const aboutRes = await fetch(
+    'https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName)',
+    {
+      headers: { Authorization: `Bearer ${token}` },
+    }
+  );
+
+  if (!aboutRes.ok) {
+    const err = await parseDriveApiError(aboutRes, 'Kiểm tra kết nối Google Drive thất bại');
+    return {
+      ok: false,
+      hasFullDriveScope,
+      hasFileScope,
+      errorCode: err.code,
+      message: err.message,
+      actionUrl: err.actionUrl,
+      rawMessage: err.rawMessage,
+    };
+  }
+
+  const aboutData = await aboutRes.json();
+  if (!hasFullDriveScope && hasFileScope) {
+    return {
+      ok: false,
+      email: aboutData?.user?.emailAddress,
+      displayName: aboutData?.user?.displayName,
+      hasFullDriveScope: false,
+      hasFileScope: true,
+      errorCode: 'INSUFFICIENT_SCOPE',
+      message:
+        'Phiên đăng nhập hiện tại chỉ có quyền giới hạn (drive.file) nên không thể đọc hoặc tải tệp vào các thư mục cũ có sẵn. Hãy bấm "Kết nối lại Drive" và tích chọn ô cấp quyền Google Drive.',
+    };
+  }
+
+  return {
+    ok: true,
+    email: aboutData?.user?.emailAddress,
+    displayName: aboutData?.user?.displayName,
+    hasFullDriveScope: true,
+    hasFileScope,
+  };
 }
 
 const DEFAULT_ROOT_FOLDER_NAME = '📁 Ho_So_Tai_Lieu_Du_An_PM';
@@ -60,17 +263,8 @@ export async function getDriveFolderMetadata(
     headers: { Authorization: `Bearer ${token}` },
   });
 
-  if (res.status === 401) {
-    throw new Error('Phiên đăng nhập Google Drive đã hết hạn (401). Vui lòng bấm "Kết nối lại Google Drive".');
-  }
-  if (res.status === 403 || res.status === 404) {
-    throw new Error(
-      `Không thể truy cập thư mục Google Drive (${res.status}). Hãy bấm "Kết nối lại Google Drive" để cấp đầy đủ quyền truy cập thư mục cũ hoặc kiểm tra lại đường link.`
-    );
-  }
   if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Lỗi đọc thư mục Google Drive (${res.status}): ${errText}`);
+    throw await parseDriveApiError(res, 'Lỗi đọc thư mục Google Drive');
   }
 
   const data = await res.json();
@@ -103,15 +297,8 @@ export async function listDriveSubfolders(
     headers: { Authorization: `Bearer ${token}` },
   });
 
-  if (res.status === 401) {
-    throw new Error('Phiên đăng nhập Google Drive đã hết hạn (401). Vui lòng kết nối lại Google Drive.');
-  }
-  if (res.status === 403 || res.status === 404) {
-    throw new Error('Không có quyền đọc thư mục Google Drive này. Vui lòng bấm "Kết nối lại Google Drive" để cấp quyền mới.');
-  }
   if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Không thể quét thư mục con trên Google Drive (${res.status}): ${errText}`);
+    throw await parseDriveApiError(res, 'Không thể quét thư mục con trên Google Drive');
   }
 
   const data = await res.json();
@@ -144,19 +331,17 @@ export async function ensureProjectRootFolder(
       },
     });
 
-    if (searchRes.status === 401) {
-      throw new Error('Phiên đăng nhập Google Drive đã hết hạn (401). Vui lòng kết nối lại Google Drive.');
+    if (!searchRes.ok) {
+      throw await parseDriveApiError(searchRes, 'Không thể tìm thư mục gốc trên Google Drive');
     }
 
-    if (searchRes.ok) {
-      const data = await searchRes.json();
-      if (data.files && data.files.length > 0) {
-        return {
-          id: data.files[0].id,
-          name: data.files[0].name,
-          webViewLink: data.files[0].webViewLink || buildDriveFolderUrl(data.files[0].id),
-        };
-      }
+    const data = await searchRes.json();
+    if (data.files && data.files.length > 0) {
+      return {
+        id: data.files[0].id,
+        name: data.files[0].name,
+        webViewLink: data.files[0].webViewLink || buildDriveFolderUrl(data.files[0].id),
+      };
     }
 
     // 2. Nếu chưa có thì tạo mới thư mục
@@ -174,8 +359,7 @@ export async function ensureProjectRootFolder(
     });
 
     if (!createRes.ok) {
-      const errText = await createRes.text();
-      throw new Error(`Không thể tạo thư mục trên Google Drive (${createRes.status}): ${errText}`);
+      throw await parseDriveApiError(createRes, 'Không thể tạo thư mục gốc trên Google Drive');
     }
 
     const created = await createRes.json();
@@ -323,24 +507,17 @@ export async function ensureFolderByName(
     headers: { Authorization: `Bearer ${token}` },
   });
 
-  if (searchRes.status === 401) {
-    throw new Error('Phiên đăng nhập Google Drive đã hết hạn (401). Vui lòng bấm "Kết nối lại Google Drive".');
-  }
-  if (searchRes.status === 403 || searchRes.status === 404) {
-    throw new Error(
-      `Không thể truy cập thư mục Google Drive (${searchRes.status}). Hãy bấm "Kết nối lại Google Drive" để cấp quyền truy cập thư mục cũ hoặc kiểm tra lại link thư mục mẹ.`
-    );
+  if (!searchRes.ok) {
+    throw await parseDriveApiError(searchRes, `Không thể truy cập thư mục "${cleanName}" trên Google Drive`);
   }
 
-  if (searchRes.ok) {
-    const data = await searchRes.json();
-    if (data.files && data.files.length > 0) {
-      return {
-        id: data.files[0].id,
-        name: data.files[0].name,
-        webViewLink: data.files[0].webViewLink || buildDriveFolderUrl(data.files[0].id),
-      };
-    }
+  const data = await searchRes.json();
+  if (data.files && data.files.length > 0) {
+    return {
+      id: data.files[0].id,
+      name: data.files[0].name,
+      webViewLink: data.files[0].webViewLink || buildDriveFolderUrl(data.files[0].id),
+    };
   }
 
   const createRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id,name,webViewLink&supportsAllDrives=true', {
@@ -357,12 +534,8 @@ export async function ensureFolderByName(
     }),
   });
 
-  if (createRes.status === 401) {
-    throw new Error('Phiên đăng nhập Google Drive đã hết hạn (401). Vui lòng bấm "Kết nối lại Google Drive".');
-  }
   if (!createRes.ok) {
-    const errText = await createRes.text();
-    throw new Error(`Không thể tạo thư mục "${cleanName}" trên Google Drive (${createRes.status}): ${errText}`);
+    throw await parseDriveApiError(createRes, `Không thể tạo thư mục "${cleanName}" trên Google Drive`);
   }
 
   const created = await createRes.json();
@@ -534,8 +707,7 @@ export async function uploadDocumentToDrive(
   });
 
   if (!res.ok) {
-    const errorBody = await res.text();
-    throw new Error(`Tải lên Google Drive thất bại (${res.status}): ${errorBody}`);
+    throw await parseDriveApiError(res, `Tải tệp "${fileName}" lên Google Drive thất bại`);
   }
 
   const result = await res.json();

@@ -24,6 +24,10 @@ import {
 import { Project, ScannedDocument, TaskItem, CategoryInfo, DocumentType } from '../types';
 import {
   DriveFolder,
+  DriveApiError,
+  DriveConnectionHealth,
+  checkDriveConnectionHealth,
+  getDriveApiEnableUrl,
   extractDriveFolderIdFromUrl,
   buildDriveFolderUrl,
   getDriveFolderMetadata,
@@ -85,6 +89,37 @@ export const DriveFolderExplorer: React.FC<DriveFolderExplorerProps> = ({
   onUpdateProjectDriveFolder,
   onNavigateToProjectDetails
 }) => {
+  // === 0. KIỂM TRA SỨC KHỎE KẾT NỐI GOOGLE DRIVE (API ĐÃ BẬT CHƯA / ĐỦ QUYỀN CHƯA) ===
+  const [driveHealth, setDriveHealth] = useState<DriveConnectionHealth | null>(null);
+  const [isCheckingHealth, setIsCheckingHealth] = useState(false);
+
+  const runHealthCheck = async (tokenToCheck: string) => {
+    setIsCheckingHealth(true);
+    try {
+      const result = await checkDriveConnectionHealth(tokenToCheck);
+      setDriveHealth(result);
+    } catch (err: any) {
+      setDriveHealth({
+        ok: false,
+        hasFullDriveScope: false,
+        hasFileScope: false,
+        errorCode: err instanceof DriveApiError ? err.code : 'UNKNOWN',
+        message: err?.message || 'Không thể kiểm tra kết nối Google Drive.',
+        actionUrl: err instanceof DriveApiError ? err.actionUrl : undefined
+      });
+    } finally {
+      setIsCheckingHealth(false);
+    }
+  };
+
+  useEffect(() => {
+    if (driveToken) {
+      runHealthCheck(driveToken);
+    } else {
+      setDriveHealth(null);
+    }
+  }, [driveToken]);
+
   // === 1. STATE CHỈNH SỬA THƯ MỤC MẸ (HỒ SƠ GỐC) ===
   const [isEditingRoot, setIsEditingRoot] = useState(false);
   const [rootLinkInput, setRootLinkInput] = useState(
@@ -92,7 +127,11 @@ export const DriveFolderExplorer: React.FC<DriveFolderExplorerProps> = ({
   );
   const [rootNameInput, setRootNameInput] = useState(driveFolderName || '');
   const [isSavingRoot, setIsSavingRoot] = useState(false);
-  const [rootStatus, setRootStatus] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
+  const [rootStatus, setRootStatus] = useState<{
+    type: 'success' | 'error' | 'info';
+    message: string;
+    actionUrl?: string;
+  } | null>(null);
 
   useEffect(() => {
     if (!isEditingRoot) {
@@ -109,7 +148,11 @@ export const DriveFolderExplorer: React.FC<DriveFolderExplorerProps> = ({
   const [creatingProjectId, setCreatingProjectId] = useState<string | null>(null);
   const [isScanningDrive, setIsScanningDrive] = useState(false);
   const [scannedDriveFolders, setScannedDriveFolders] = useState<Array<DriveFolder & { parentLabel?: string }>>([]);
-  const [childNotice, setChildNotice] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
+  const [childNotice, setChildNotice] = useState<{
+    type: 'success' | 'error' | 'info';
+    message: string;
+    actionUrl?: string;
+  } | null>(null);
 
   // === 3. STATE TÌM KIẾM TÀI LIỆU SCAN ===
   const [searchQuery, setSearchQuery] = useState('');
@@ -138,21 +181,40 @@ export const DriveFolderExplorer: React.FC<DriveFolderExplorerProps> = ({
     try {
       // Trường hợp người dùng dán Link / ID thư mục mẹ có sẵn trên Drive
       if (parsedId) {
+        const cleanUrl = buildDriveFolderUrl(parsedId);
         if (driveToken) {
-          const meta = await getDriveFolderMetadata(driveToken, parsedId);
-          onUpdateRootDriveFolder({
-            folderId: meta.id,
-            folderLink: meta.webViewLink || buildDriveFolderUrl(meta.id),
-            name: trimmedName || meta.name
-          });
-          setRootStatus({
-            type: 'success',
-            message: `Đã liên kết Thư mục mẹ "${meta.name}" trên Google Drive thành công! Không cần tải lại tài liệu cũ.`
-          });
+          try {
+            const meta = await getDriveFolderMetadata(driveToken, parsedId);
+            onUpdateRootDriveFolder({
+              folderId: meta.id,
+              folderLink: meta.webViewLink || cleanUrl,
+              name: trimmedName || meta.name
+            });
+            setRootStatus({
+              type: 'success',
+              message: `Đã liên kết Thư mục mẹ "${meta.name}" trên Google Drive thành công! Không cần tải lại tài liệu cũ.`
+            });
+            setIsEditingRoot(false);
+            return;
+          } catch (verifyErr: any) {
+            // VẪN LƯU lại link & ID người dùng vừa dán để không mất công dán lại, đồng thời báo chính xác nguyên nhân 403/API
+            onUpdateRootDriveFolder({
+              folderId: parsedId,
+              folderLink: cleanUrl,
+              name: trimmedName || driveFolderName || 'Hồ sơ gốc'
+            });
+            setRootStatus({
+              type: 'error',
+              message: `Đã lưu tạm link Thư mục mẹ (ID: ${parsedId.slice(0, 12)}…), nhưng chưa đồng bộ được với Google Drive: ${verifyErr?.message || 'Lỗi truy cập Drive'}`,
+              actionUrl: verifyErr instanceof DriveApiError ? verifyErr.actionUrl : undefined
+            });
+            setIsEditingRoot(false);
+            return;
+          }
         } else {
           onUpdateRootDriveFolder({
             folderId: parsedId,
-            folderLink: buildDriveFolderUrl(parsedId),
+            folderLink: cleanUrl,
             name: trimmedName || driveFolderName || 'Hồ sơ gốc'
           });
           setRootStatus({
@@ -199,7 +261,8 @@ export const DriveFolderExplorer: React.FC<DriveFolderExplorerProps> = ({
     } catch (err: any) {
       setRootStatus({
         type: 'error',
-        message: err?.message || 'Không thể lưu Thư mục mẹ.'
+        message: err?.message || 'Không thể lưu Thư mục mẹ.',
+        actionUrl: err instanceof DriveApiError ? err.actionUrl : undefined
       });
     } finally {
       setIsSavingRoot(false);
@@ -300,7 +363,8 @@ export const DriveFolderExplorer: React.FC<DriveFolderExplorerProps> = ({
     } catch (err: any) {
       setChildNotice({
         type: 'error',
-        message: err?.message || 'Không thể quét thư mục con trên Google Drive.'
+        message: err?.message || 'Không thể quét thư mục con trên Google Drive.',
+        actionUrl: err instanceof DriveApiError ? err.actionUrl : undefined
       });
     } finally {
       setIsScanningDrive(false);
@@ -335,23 +399,37 @@ export const DriveFolderExplorer: React.FC<DriveFolderExplorerProps> = ({
       return;
     }
 
+    const cleanUrl = buildDriveFolderUrl(parsedId);
     setSavingProjectId(proj.id);
     try {
       if (driveToken) {
-        const meta = await getDriveFolderMetadata(driveToken, parsedId);
-        onUpdateProjectDriveFolder(proj.id, {
-          driveFolderId: meta.id,
-          driveFolderLink: meta.webViewLink || buildDriveFolderUrl(meta.id),
-          driveFolderPath: `${meta.name}/`
-        });
-        setChildNotice({
-          type: 'success',
-          message: `Đã liên kết dự án [${proj.code}] với thư mục Drive "${meta.name}". Khi tải bổ sung tài liệu, ứng dụng sẽ lưu trực tiếp vào thư mục này!`
-        });
+        try {
+          const meta = await getDriveFolderMetadata(driveToken, parsedId);
+          onUpdateProjectDriveFolder(proj.id, {
+            driveFolderId: meta.id,
+            driveFolderLink: meta.webViewLink || cleanUrl,
+            driveFolderPath: `${meta.name}/`
+          });
+          setChildNotice({
+            type: 'success',
+            message: `Đã liên kết dự án [${proj.code}] với thư mục Drive "${meta.name}". Khi tải bổ sung tài liệu, ứng dụng sẽ lưu trực tiếp vào thư mục này!`
+          });
+        } catch (verifyErr: any) {
+          // Vẫn lưu lại link vừa dán để không mất, kèm thông báo lỗi thật từ Google
+          onUpdateProjectDriveFolder(proj.id, {
+            driveFolderId: parsedId,
+            driveFolderLink: cleanUrl
+          });
+          setChildNotice({
+            type: 'error',
+            message: `Đã lưu tạm link Drive cho dự án [${proj.code}], nhưng chưa xác thực được qua Google Drive API: ${verifyErr?.message || 'Lỗi truy cập Drive'}`,
+            actionUrl: verifyErr instanceof DriveApiError ? verifyErr.actionUrl : undefined
+          });
+        }
       } else {
         onUpdateProjectDriveFolder(proj.id, {
           driveFolderId: parsedId,
-          driveFolderLink: buildDriveFolderUrl(parsedId)
+          driveFolderLink: cleanUrl
         });
         setChildNotice({
           type: 'info',
@@ -359,11 +437,6 @@ export const DriveFolderExplorer: React.FC<DriveFolderExplorerProps> = ({
         });
       }
       setEditingProjectId(null);
-    } catch (err: any) {
-      setChildNotice({
-        type: 'error',
-        message: err?.message || `Không thể liên kết thư mục Drive cho dự án [${proj.code}].`
-      });
     } finally {
       setSavingProjectId(null);
     }
@@ -449,7 +522,8 @@ export const DriveFolderExplorer: React.FC<DriveFolderExplorerProps> = ({
     } catch (err: any) {
       setChildNotice({
         type: 'error',
-        message: err?.message || `Không thể tạo thư mục cho dự án [${proj.code}].`
+        message: err?.message || `Không thể tạo thư mục cho dự án [${proj.code}].`,
+        actionUrl: err instanceof DriveApiError ? err.actionUrl : undefined
       });
     } finally {
       setCreatingProjectId(null);
@@ -524,6 +598,75 @@ export const DriveFolderExplorer: React.FC<DriveFolderExplorerProps> = ({
 
   return (
     <div className="space-y-6">
+      {/* 0. CẢNH BÁO CHẨN ĐOÁN GOOGLE DRIVE API (HIỆN NGAY NẾU GOOGLE DRIVE API CHƯA BẬT HOẶC THIẾU QUYỀN) */}
+      {isDriveConnected && driveHealth && !driveHealth.ok && (
+        <div className="bg-rose-950/60 border border-rose-500/50 rounded-2xl p-4 sm:p-5 shadow-md space-y-3">
+          <div className="flex flex-col md:flex-row md:items-start justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-500/20 border border-rose-500/40 text-rose-300 flex items-center justify-center shrink-0">
+                <AlertCircle className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-sm font-bold text-rose-200">
+                  {driveHealth.errorCode === 'API_DISABLED'
+                    ? 'Google Drive API chưa được bật trong dự án Firebase mới của bạn'
+                    : driveHealth.errorCode === 'INSUFFICIENT_SCOPE'
+                    ? 'Tài khoản Google chưa được tích chọn quyền truy cập Google Drive'
+                    : 'Lỗi kết nối Google Drive (403)'}
+                </h3>
+                <p className="text-xs text-rose-100/90 leading-relaxed">
+                  {driveHealth.message}
+                </p>
+                {driveHealth.errorCode === 'API_DISABLED' && (
+                  <p className="text-[11px] text-amber-200/90 leading-relaxed">
+                    <strong>Hướng dẫn 2 bước (mất 15 giây):</strong> Bước 1: Bấm nút <em>"Mở Google Cloud bật Google Drive API"</em> → nhấn nút màu xanh <strong>ENABLE (Bật)</strong> → chờ ~30 giây. Bước 2: Quay lại đây bấm <em>"Kiểm tra lại kết nối"</em>.
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {(driveHealth.actionUrl || driveHealth.errorCode === 'API_DISABLED') && (
+                <a
+                  href={driveHealth.actionUrl || getDriveApiEnableUrl()}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-sm transition-colors cursor-pointer"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Mở Google Cloud bật Google Drive API</span>
+                </a>
+              )}
+
+              <button
+                type="button"
+                onClick={onGoogleSignIn}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white transition-colors cursor-pointer"
+              >
+                <FolderSync className="w-3.5 h-3.5" />
+                <span>Kết nối lại Google Drive</span>
+              </button>
+
+              {driveToken && (
+                <button
+                  type="button"
+                  disabled={isCheckingHealth}
+                  onClick={() => runHealthCheck(driveToken)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  {isCheckingHealth ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  )}
+                  <span>Kiểm tra lại</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 1. THƯ MỤC MẸ (THƯ MỤC GỐC GOOGLE DRIVE - CHỈNH SỬA / DÁN LINK ĐƯỢC) */}
       <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 sm:p-6 shadow-sm space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
@@ -721,13 +864,26 @@ export const DriveFolderExplorer: React.FC<DriveFolderExplorerProps> = ({
               <span>{rootStatus.message}</span>
             </div>
             {rootStatus.type === 'error' && (
-              <button
-                type="button"
-                onClick={onGoogleSignIn}
-                className="px-2.5 py-1 rounded-lg bg-rose-500 hover:bg-rose-400 text-white font-semibold text-[11px] cursor-pointer shrink-0"
-              >
-                Kết nối lại Google Drive
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {rootStatus.actionUrl && (
+                  <a
+                    href={rootStatus.actionUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-[11px] cursor-pointer"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>Bật Google Drive API</span>
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={onGoogleSignIn}
+                  className="px-2.5 py-1 rounded-lg bg-rose-500 hover:bg-rose-400 text-white font-semibold text-[11px] cursor-pointer"
+                >
+                  Kết nối lại Google Drive
+                </button>
+              </div>
             )}
           </div>
         )}
@@ -805,13 +961,26 @@ export const DriveFolderExplorer: React.FC<DriveFolderExplorerProps> = ({
               <span>{childNotice.message}</span>
             </div>
             {childNotice.type === 'error' && (
-              <button
-                type="button"
-                onClick={onGoogleSignIn}
-                className="px-2.5 py-1 rounded-lg bg-rose-500 hover:bg-rose-400 text-white font-semibold text-[11px] cursor-pointer shrink-0"
-              >
-                Kết nối lại Google Drive
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {childNotice.actionUrl && (
+                  <a
+                    href={childNotice.actionUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-[11px] cursor-pointer"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>Bật Google Drive API</span>
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={onGoogleSignIn}
+                  className="px-2.5 py-1 rounded-lg bg-rose-500 hover:bg-rose-400 text-white font-semibold text-[11px] cursor-pointer"
+                >
+                  Kết nối lại Google Drive
+                </button>
+              </div>
             )}
           </div>
         )}

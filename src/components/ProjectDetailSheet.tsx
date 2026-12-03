@@ -46,6 +46,7 @@ import {
   ManagedDepartmentInfo
 } from '../types';
 import { 
+  DriveApiError,
   ensureProjectHierarchicalFolder,
   ensureProjectRootFolder,
   extractDriveFolderIdFromUrl,
@@ -427,6 +428,7 @@ export const ProjectDetailSheet: React.FC<ProjectDetailSheetProps> = ({
   const [uploadTarget, setUploadTarget] = useState<{ type: 'detail' | 'attached'; id: string; sectionId?: string } | null>(null);
   const [uploadStatusText, setUploadStatusText] = useState('');
   const [uploadErrorText, setUploadErrorText] = useState<string | null>(null);
+  const [uploadErrorActionUrl, setUploadErrorActionUrl] = useState<string | null>(null);
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
   const [copyLinkSuccess, setCopyLinkSuccess] = useState(false);
   const jsonFileInputRef = useRef<HTMLInputElement>(null);
@@ -1159,6 +1161,7 @@ export const ProjectDetailSheet: React.FC<ProjectDetailSheetProps> = ({
     const subFolderType = uploadTarget.type === 'detail' ? 'Chi tiết' : (targetSection?.title || 'Tài liệu kèm theo');
 
     setUploadErrorText(null);
+    setUploadErrorActionUrl(null);
 
     if (!isDriveConnected || !driveToken) {
       setUploadErrorText(
@@ -1244,8 +1247,9 @@ export const ProjectDetailSheet: React.FC<ProjectDetailSheetProps> = ({
       }
     } catch (err: any) {
       const msg = err?.message || 'Lỗi không xác định khi tải lên Google Drive.';
+      setUploadErrorActionUrl(err instanceof DriveApiError && err.actionUrl ? err.actionUrl : null);
       setUploadErrorText(
-        `Không thể tải "${file.name}" lên Google Drive: ${msg} (Mẹo: Vào Tiến độ → Thư mục lưu trữ Google Drive để kiểm tra / dán lại link Thư mục mẹ hoặc Thư mục con dự án, hoặc bấm "Kết nối lại Google Drive").`
+        `Không thể tải "${file.name}" lên Google Drive: ${msg}`
       );
     } finally {
       setTimeout(() => {
@@ -1591,7 +1595,18 @@ export const ProjectDetailSheet: React.FC<ProjectDetailSheetProps> = ({
             <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
             <span>{uploadErrorText}</span>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {uploadErrorActionUrl && (
+              <a
+                href={uploadErrorActionUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-[11px] cursor-pointer"
+              >
+                <ExternalLink className="w-3 h-3" />
+                <span>Bật Google Drive API</span>
+              </a>
+            )}
             <button
               type="button"
               onClick={onGoogleSignIn}
@@ -1601,7 +1616,10 @@ export const ProjectDetailSheet: React.FC<ProjectDetailSheetProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setUploadErrorText(null)}
+              onClick={() => {
+                setUploadErrorText(null);
+                setUploadErrorActionUrl(null);
+              }}
               className="px-2 py-1 rounded-lg bg-slate-900/70 hover:bg-slate-800 text-slate-300 text-[11px] cursor-pointer"
             >
               Đóng

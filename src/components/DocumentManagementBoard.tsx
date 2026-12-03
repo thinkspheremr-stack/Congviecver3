@@ -45,6 +45,7 @@ import {
   DEFAULT_MANAGED_DEPARTMENTS
 } from '../services/taskStorage';
 import {
+  DriveApiError,
   ensureProjectRootFolder,
   ensureDepartmentFolderInRoot,
   uploadDocumentToDrive
@@ -439,6 +440,7 @@ export const DocumentManagementBoard: React.FC<DocumentManagementBoardProps> = (
   const [isUploadingDrive, setIsUploadingDrive] = useState(false);
   const [driveUploadStatus, setDriveUploadStatus] = useState<string | null>(null);
   const [driveUploadError, setDriveUploadError] = useState<string | null>(null);
+  const [driveUploadActionUrl, setDriveUploadActionUrl] = useState<string | null>(null);
   const [uploadedDriveFolderLink, setUploadedDriveFolderLink] = useState<string | null>(null);
   const [uploadedDriveFolderPath, setUploadedDriveFolderPath] = useState<string | null>(null);
 
@@ -460,6 +462,7 @@ export const DocumentManagementBoard: React.FC<DocumentManagementBoardProps> = (
   const [isQuickUploadingDrive, setIsQuickUploadingDrive] = useState(false);
   const [quickUploadStatus, setQuickUploadStatus] = useState<string | null>(null);
   const [quickUploadError, setQuickUploadError] = useState<string | null>(null);
+  const [quickUploadActionUrl, setQuickUploadActionUrl] = useState<string | null>(null);
   const quickFileInputRef = useRef<HTMLInputElement>(null);
 
   // Tài liệu đồng bộ từ Dự án (Chi tiết dự án / Tài liệu kèm theo) sẽ khóa trường Dự án để bảo vệ liên kết về dự án mẹ
@@ -708,6 +711,7 @@ export const DocumentManagementBoard: React.FC<DocumentManagementBoardProps> = (
 
     setQuickUploadError(null);
     setQuickUploadStatus(null);
+    setQuickUploadActionUrl(null);
 
     if (!driveToken) {
       setQuickUploadError(
@@ -730,11 +734,8 @@ export const DocumentManagementBoard: React.FC<DocumentManagementBoardProps> = (
       setQuickUploadStatus(`Đã lưu thực tế lên Google Drive → ${folderPath}${uploaded.name}`);
     } catch (err: any) {
       const msg = err?.message || 'Lỗi không xác định';
-      setQuickUploadError(
-        msg.includes('401')
-          ? 'Phiên đăng nhập Google Drive đã hết hạn. Vui lòng bấm "Kết nối Google Drive" lại để tải tệp.'
-          : `Không thể tải tệp lên Google Drive: ${msg}`
-      );
+      setQuickUploadActionUrl(err instanceof DriveApiError && err.actionUrl ? err.actionUrl : null);
+      setQuickUploadError(msg);
     } finally {
       setIsQuickUploadingDrive(false);
       if (quickFileInputRef.current) quickFileInputRef.current.value = '';
@@ -960,6 +961,7 @@ export const DocumentManagementBoard: React.FC<DocumentManagementBoardProps> = (
 
     setDriveUploadError(null);
     setDriveUploadStatus(null);
+    setDriveUploadActionUrl(null);
 
     if (!driveToken) {
       setDriveUploadError(
@@ -1007,11 +1009,8 @@ export const DocumentManagementBoard: React.FC<DocumentManagementBoardProps> = (
       setDriveUploadStatus(`Đã tải "${uploaded.name}" lên Google Drive → ${folderPath}`);
     } catch (err: any) {
       const msg = err?.message || 'Lỗi không xác định';
-      setDriveUploadError(
-        msg.includes('401')
-          ? 'Phiên đăng nhập Google Drive đã hết hạn. Vui lòng bấm "Kết nối Google Drive" lại để tải tệp.'
-          : `Không thể tải tệp lên Google Drive: ${msg}`
-      );
+      setDriveUploadActionUrl(err instanceof DriveApiError && err.actionUrl ? err.actionUrl : null);
+      setDriveUploadError(msg);
     } finally {
       setIsUploadingDrive(false);
       if (modalFileInputRef.current) modalFileInputRef.current.value = '';
@@ -2285,15 +2284,28 @@ export const DocumentManagementBoard: React.FC<DocumentManagementBoardProps> = (
                       <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
                       <span>{driveUploadError}</span>
                     </div>
-                    {!driveToken && onGoogleSignIn && (
-                      <button
-                        type="button"
-                        onClick={onGoogleSignIn}
-                        className="px-2.5 py-1 rounded-lg bg-rose-500 hover:bg-rose-400 text-white font-semibold text-[11px] transition-colors cursor-pointer shrink-0"
-                      >
-                        Kết nối ngay
-                      </button>
-                    )}
+                    <div className="flex items-center gap-2 shrink-0">
+                      {driveUploadActionUrl && (
+                        <a
+                          href={driveUploadActionUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-[11px] cursor-pointer"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          <span>Bật Google Drive API</span>
+                        </a>
+                      )}
+                      {onGoogleSignIn && (
+                        <button
+                          type="button"
+                          onClick={onGoogleSignIn}
+                          className="px-2.5 py-1 rounded-lg bg-rose-500 hover:bg-rose-400 text-white font-semibold text-[11px] transition-colors cursor-pointer"
+                        >
+                          Kết nối lại Drive
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
 
@@ -2732,9 +2744,22 @@ export const DocumentManagementBoard: React.FC<DocumentManagementBoardProps> = (
                   )}
 
                   {quickUploadError && (
-                    <div className="p-2 rounded-lg bg-rose-950/50 border border-rose-500/40 text-[11px] text-rose-200 flex items-center gap-1.5">
-                      <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-                      <span>{quickUploadError}</span>
+                    <div className="p-2 rounded-lg bg-rose-950/50 border border-rose-500/40 text-[11px] text-rose-200 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                        <span>{quickUploadError}</span>
+                      </div>
+                      {quickUploadActionUrl && (
+                        <a
+                          href={quickUploadActionUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold shrink-0"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          <span>Bật Drive API</span>
+                        </a>
+                      )}
                     </div>
                   )}
 
